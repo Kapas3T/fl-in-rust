@@ -1,25 +1,60 @@
-//! Real-time audio engine: tempo clock, step sequencer, built-in drum voices.
+//! Real-time audio engine: tempo clock, step sequencer, built-in drum voices, sampler.
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 pub const STEPS: usize = 16;
+/// Channel storage is preallocated so adding channels never allocates on the audio thread.
+pub const MAX_CHANNELS: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Decoded audio file, stereo frames at the file's own sample rate.
+pub struct Sample {
+    pub name: String,
+    pub frames: Vec<[f32; 2]>,
+    pub rate: f32,
+}
+
+impl Sample {
+    /// shortcut: WAV only (8/16/24/32-bit int, 32-bit float); add symphonia if MP3/FLAC/OGG are wanted.
+    pub fn load(path: &Path) -> Result<Sample, String> {
+        let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let spec = r.spec();
+        let raw: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<_, _>>(),
+            hound::SampleFormat::Int => {
+                let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
+                r.samples::<i32>().map(|s| s.map(|v| v as f32 * scale)).collect()
+            }
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        let nch = spec.channels.max(1) as usize;
+        let frames = raw
+            .chunks_exact(nch)
+            .map(|f| if nch == 1 { [f[0], f[0]] } else { [f[0], f[1]] })
+            .collect();
+        let name = path.file_stem().map_or("Sample".into(), |s| s.to_string_lossy().into_owned());
+        Ok(Sample { name, frames, rate: spec.sample_rate as f32 })
+    }
+}
+
+#[derive(Clone)]
 pub enum Inst {
     Kick,
     Clap,
     Hat,
     Snare,
+    Sample(Arc<Sample>),
 }
 
 impl Inst {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Inst::Kick => "Kick",
             Inst::Clap => "Clap",
             Inst::Hat => "Hat",
             Inst::Snare => "Snare",
+            Inst::Sample(s) => &s.name,
         }
     }
 }
@@ -31,6 +66,8 @@ pub enum Msg {
     Bpm(f32),
     Swing(f32),
     Play(bool),
+    SetInst(usize, Inst),
+    AddChannel(Channel),
 }
 
 /// Pattern state shared in shape by UI and engine (each keeps its own copy).
@@ -39,6 +76,12 @@ pub struct Channel {
     pub inst: Inst,
     pub steps: [bool; STEPS],
     pub vol: f32,
+}
+
+impl Channel {
+    pub fn new(inst: Inst) -> Self {
+        Channel { inst, steps: [false; STEPS], vol: 0.78 }
+    }
 }
 
 pub fn default_channels() -> Vec<Channel> {
@@ -55,11 +98,13 @@ pub fn default_channels() -> Vec<Channel> {
     ]
 }
 
+#[derive(Default)]
 struct Voice {
     t: f32, // seconds since trigger
     active: bool,
     phase: f32,
     prev_noise: f32,
+    pos: f64, // sampler read position, in file frames
 }
 
 pub struct Engine {
@@ -77,11 +122,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(sr: f32, channels: Vec<Channel>, bpm: f32, rx: Receiver<Msg>) -> Self {
-        let voices = channels
-            .iter()
-            .map(|_| Voice { t: 0.0, active: false, phase: 0.0, prev_noise: 0.0 })
-            .collect();
+    pub fn new(sr: f32, mut channels: Vec<Channel>, bpm: f32, rx: Receiver<Msg>) -> Self {
+        channels.reserve(MAX_CHANNELS.saturating_sub(channels.len()));
+        let mut voices = Vec::with_capacity(MAX_CHANNELS);
+        voices.resize_with(channels.len(), Voice::default);
         Engine {
             sr,
             channels,
@@ -119,6 +163,16 @@ impl Engine {
                         self.playhead.store(usize::MAX, Ordering::Relaxed);
                     }
                 }
+                Msg::SetInst(c, inst) => {
+                    // shortcut: the replaced sample may be freed here on the audio thread; hand it back to the UI if that ever glitches
+                    self.channels[c].inst = inst;
+                    self.voices[c] = Voice::default();
+                }
+                Msg::AddChannel(ch) if self.channels.len() < MAX_CHANNELS => {
+                    self.channels.push(ch);
+                    self.voices.push(Voice::default());
+                }
+                Msg::AddChannel(_) => {}
             }
         }
     }
@@ -140,7 +194,7 @@ impl Engine {
                 if self.until_next <= 0.0 {
                     for (c, ch) in self.channels.iter().enumerate() {
                         if ch.steps[self.step] {
-                            self.voices[c] = Voice { t: 0.0, active: true, phase: 0.0, prev_noise: 0.0 };
+                            self.voices[c] = Voice { active: true, ..Voice::default() };
                         }
                     }
                     self.playhead.store(self.step, Ordering::Relaxed);
@@ -149,16 +203,16 @@ impl Engine {
                 }
                 self.until_next -= 1.0;
             }
-            let mut mix = 0.0;
+            let (mut l, mut r) = (0.0, 0.0);
             for c in 0..self.voices.len() {
                 if !self.voices[c].active {
                     continue;
                 }
                 let n = self.noise();
-                let (inst, vol) = (self.channels[c].inst, self.channels[c].vol);
+                let ch = &self.channels[c];
                 let v = &mut self.voices[c];
                 let t = v.t;
-                let s = match inst {
+                let s = match &ch.inst {
                     Inst::Kick => {
                         let f = 45.0 + 110.0 * (-t * 30.0).exp();
                         v.phase += f * dt;
@@ -183,15 +237,36 @@ impl Engine {
                         let env = burst.fold(0.0f32, f32::max).max(0.4 * (-t * 14.0).exp() * (t > 0.022) as u8 as f32);
                         n * env
                     }
+                    Inst::Sample(smp) => {
+                        let i = v.pos as usize;
+                        let Some(a) = smp.frames.get(i) else {
+                            v.active = false;
+                            continue;
+                        };
+                        let b = smp.frames.get(i + 1).unwrap_or(a);
+                        let f = (v.pos - i as f64) as f32; // linear interpolation between frames
+                        v.pos += (smp.rate / self.sr) as f64;
+                        l += (a[0] + (b[0] - a[0]) * f) * ch.vol;
+                        r += (a[1] + (b[1] - a[1]) * f) * ch.vol;
+                        continue;
+                    }
                 };
                 v.t += dt;
                 if v.t > 1.5 {
                     v.active = false;
                 }
-                mix += s * vol;
+                l += s * ch.vol;
+                r += s * ch.vol;
             }
-            let mix = mix.tanh(); // soft-clip master
-            frame.iter_mut().for_each(|x| *x = mix);
+            let (l, r) = (l.tanh(), r.tanh()); // soft-clip master
+            match frame {
+                [m] => *m = (l + r) * 0.5,
+                [fl, fr, rest @ ..] => {
+                    (*fl, *fr) = (l, r);
+                    rest.fill(0.0);
+                }
+                [] => {}
+            }
         }
     }
 }
@@ -238,5 +313,38 @@ mod tests {
         e.swing = 0.7;
         assert!((e.step_len(0) + e.step_len(1) - 12_000.0).abs() < 1e-6);
         assert!(e.step_len(0) > e.step_len(1));
+    }
+
+    #[test]
+    fn wav_loads_and_plays_resampled_on_added_channel() {
+        // 16-bit mono WAV at half the engine rate: 100 frames of 0.5
+        let path = std::env::temp_dir().join(format!("flrs_test_{}.wav", std::process::id()));
+        let spec = hound::WavSpec { channels: 1, sample_rate: 24_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        (0..100).for_each(|_| w.write_sample(16384i16).unwrap());
+        w.finalize().unwrap();
+        let smp = Sample::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(smp.frames.len(), 100);
+        assert_eq!(smp.frames[0], [0.5, 0.5]);
+
+        let (tx, rx) = channel();
+        let mut e = Engine::new(48_000.0, vec![], 120.0, rx);
+        let mut ch = Channel::new(Inst::Sample(Arc::new(smp)));
+        ch.vol = 1.0;
+        ch.steps[0] = true;
+        tx.send(Msg::AddChannel(ch)).unwrap();
+        tx.send(Msg::Play(true)).unwrap();
+        let mut buf = vec![0.0; 2 * 400];
+        e.process(&mut buf, 2);
+        let frames: Vec<&[f32]> = buf.chunks(2).collect();
+        assert!((frames[0][0] - 0.5f32.tanh()).abs() < 1e-6);
+        assert!((frames[199][1] - 0.5f32.tanh()).abs() < 1e-6); // 100 frames at 24k last 200 at 48k
+        assert_eq!(frames[200], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn missing_file_is_an_error_not_a_panic() {
+        assert!(Sample::load(Path::new("/nonexistent/x.wav")).is_err());
     }
 }

@@ -138,6 +138,7 @@ pub fn window(ctx: &egui::Context, c: usize, ch: &mut Channel, open: &mut bool) 
         .id(egui::Id::unique(("sampler", c)))
         .open(open)
         .resizable(false)
+        .default_pos(pos2(260.0 + 28.0 * (c % 10) as f32, 70.0 + 28.0 * (c % 10) as f32)) // cascade like FL
         .default_width(440.0)
         .show(ctx, |ui| {
             ui.set_width(440.0);

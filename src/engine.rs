@@ -1,6 +1,7 @@
-//! Real-time audio engine: tempo clock, step sequencer, sampler channels.
+//! Real-time audio engine: tempo clock, step sequencer, sampler voices, metronome, master meter.
+use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
@@ -33,6 +34,10 @@ impl Sample {
         Sample { name, frames, rate, peaks }
     }
 
+    pub fn secs(&self) -> f32 {
+        self.frames.len() as f32 / self.rate
+    }
+
     /// shortcut: WAV only (8/16/24/32-bit int, 32-bit float); add symphonia if MP3/FLAC/OGG are wanted.
     pub fn load(path: &Path) -> Result<Sample, String> {
         let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -53,10 +58,18 @@ impl Sample {
         let name = path.file_stem().map_or("Sample".into(), |s| s.to_string_lossy().into_owned());
         Ok(Sample::from_frames(name, frames, spec.sample_rate as f32))
     }
+
+    /// Load from a project source: a file path, or "builtin:<Name>" for a generated drum.
+    pub fn from_source(src: &str) -> Result<Arc<Sample>, String> {
+        match src.strip_prefix("builtin:") {
+            Some(name) => builtin_drums().into_iter().find(|s| s.name == name).ok_or(format!("unknown built-in sound {name}")),
+            None => Sample::load(Path::new(src)).map(Arc::new),
+        }
+    }
 }
 
 /// Built-in one-shots so a fresh project makes sound with no sample files.
-fn builtin_drums() -> [Arc<Sample>; 4] {
+pub fn builtin_drums() -> [Arc<Sample>; 4] {
     const SR: f32 = 44_100.0;
     const DT: f32 = 1.0 / SR;
     let render = |name: &str, secs: f32, mut f: Box<dyn FnMut(f32) -> f32 + '_>| {
@@ -103,7 +116,7 @@ fn builtin_drums() -> [Arc<Sample>; 4] {
 }
 
 /// Resampling quality used when the sample is played at a different rate.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Interp {
     None,
     Linear,
@@ -118,6 +131,100 @@ impl Interp {
             Interp::Linear => "Linear",
             Interp::Hermite => "4-point Hermite",
         }
+    }
+}
+
+/// How the sampler's time-stretching PITCH and MUL are applied.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum StretchMode {
+    /// Speed change: pitch and length move together (live, no rendering).
+    Resample,
+    /// Pitch and length independent; formants move with the pitch.
+    Stretch,
+    /// Like Stretch, but formants are kept and can be shifted with the FORMANT knob.
+    StretchPro,
+}
+
+impl StretchMode {
+    pub const ALL: [StretchMode; 3] = [StretchMode::Resample, StretchMode::Stretch, StretchMode::StretchPro];
+    pub fn name(self) -> &'static str {
+        match self {
+            StretchMode::Resample => "Resample",
+            StretchMode::Stretch => "Stretch",
+            StretchMode::StretchPro => "Stretch pro",
+        }
+    }
+}
+
+/// Sampler plugin settings: everything the project file stores for a channel.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Params {
+    pub source: Option<String>, // file path or "builtin:<Name>"
+    pub vol: f32,
+    pub pan: f32,         // -1 left .. 1 right
+    pub pitch: f32,       // header pitch knob, semitones, always resamples live
+    pub pitch_range: f32, // header pitch knob range, ± semitones
+    pub track: usize,     // mixer insert (0 = master)
+    pub start: f32,       // trim, fraction of the sample
+    pub end: f32,
+    pub reverse: bool,
+    pub invert: bool, // polarity
+    pub interp: Interp,
+    pub mode: StretchMode,
+    pub st_pitch: f32, // time-stretching pitch, semitones
+    pub mul: f32,      // time-stretching length multiplier
+    pub formant: f32,  // semitones, Stretch pro only
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            source: None,
+            vol: 0.78,
+            pan: 0.0,
+            pitch: 0.0,
+            pitch_range: 2.0,
+            track: 0,
+            start: 0.0,
+            end: 1.0,
+            reverse: false,
+            invert: false,
+            interp: Interp::Hermite,
+            mode: StretchMode::Resample,
+            st_pitch: 0.0,
+            mul: 1.0,
+            formant: 0.0,
+        }
+    }
+}
+
+/// Settings that require re-rendering the stretched sample.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct StretchKey {
+    pub mode: StretchMode,
+    pub pitch: f32,
+    pub mul: f32,
+    pub formant: f32,
+}
+
+impl Params {
+    pub fn stretch_key(&self) -> Option<StretchKey> {
+        (self.mode != StretchMode::Resample).then_some(StretchKey { mode: self.mode, pitch: self.st_pitch, mul: self.mul, formant: self.formant })
+    }
+
+    /// Playback speed relative to the sample's own rate.
+    pub fn speed(&self) -> f64 {
+        let st = self.pitch + if self.mode == StretchMode::Resample { self.st_pitch } else { 0.0 };
+        let mul = if self.mode == StretchMode::Resample { self.mul.max(0.01) } else { 1.0 };
+        2f64.powf(st as f64 / 12.0) / mul as f64
+    }
+
+    /// Trimmed frame range [s0, s1), never empty for a non-empty sample.
+    pub fn region(&self, n: usize) -> (usize, usize) {
+        let s0 = ((self.start.clamp(0.0, 1.0) * n as f32) as usize).min(n.saturating_sub(1));
+        let s1 = ((self.end.clamp(0.0, 1.0) * n as f32) as usize).clamp(s0 + 1, n.max(1));
+        (s0, s1)
     }
 }
 
@@ -150,75 +257,51 @@ fn read(frames: &[[f32; 2]], x: f64, mode: Interp) -> [f32; 2] {
 pub enum Msg {
     Bpm(f32),
     Swing(f32),
-    Play(bool),
+    /// Start or resume from the current position.
+    Play,
+    /// Stop, keeping the position.
+    Pause,
+    /// Stop and rewind.
+    Stop,
     /// Replace channel `i`, or append when `i` == channel count.
     Channel(usize, Channel),
-    /// Preview: play channel `i` once now.
-    Trigger(usize),
+    /// Drop channels from index `n` on.
+    Truncate(usize),
+    /// Play channel `i` once now, transposed by the given semitones.
+    Trigger(usize, f32),
+    Metronome(bool),
+    MasterVol(f32),
+    /// Browser preview: play this sample once (None stops it).
+    Preview(Option<Arc<Sample>>),
 }
 
-/// A sampler channel. The UI and the engine each keep a copy; the UI sends the whole channel on every edit.
+/// What the engine needs to play one channel: plugin settings, the sound to play, and the current pattern's steps.
 #[derive(Clone)]
 pub struct Channel {
+    pub p: Params,
     pub sample: Option<Arc<Sample>>,
     pub steps: [bool; STEPS],
-    pub vol: f32,
-    pub pan: f32,   // -1 left .. 1 right
-    pub pitch: f32, // semitones
-    pub start: f32, // trim, fraction of the sample
-    pub end: f32,
-    pub reverse: bool,
-    pub invert: bool, // polarity
-    pub interp: Interp,
-}
-
-impl Channel {
-    pub fn new(sample: Option<Arc<Sample>>) -> Self {
-        Channel {
-            sample,
-            steps: [false; STEPS],
-            vol: 0.78,
-            pan: 0.0,
-            pitch: 0.0,
-            start: 0.0,
-            end: 1.0,
-            reverse: false,
-            invert: false,
-            interp: Interp::Hermite,
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        self.sample.as_ref().map_or("Sampler", |s| &s.name)
-    }
-
-    /// Trimmed frame range [s0, s1), never empty for a non-empty sample.
-    pub fn region(&self, n: usize) -> (usize, usize) {
-        let s0 = ((self.start.clamp(0.0, 1.0) * n as f32) as usize).min(n.saturating_sub(1));
-        let s1 = ((self.end.clamp(0.0, 1.0) * n as f32) as usize).clamp(s0 + 1, n.max(1));
-        (s0, s1)
-    }
-}
-
-pub fn default_channels() -> Vec<Channel> {
-    let pats: [&[usize]; 4] = [&[0, 4, 8, 12], &[4, 12], &[2, 6, 10, 14], &[]];
-    let vols = [0.8, 0.6, 0.4, 0.6];
-    builtin_drums()
-        .into_iter()
-        .zip(pats)
-        .zip(vols)
-        .map(|((s, p), vol)| {
-            let mut ch = Channel { vol, ..Channel::new(Some(s)) };
-            p.iter().for_each(|&i| ch.steps[i] = true);
-            ch
-        })
-        .collect()
 }
 
 #[derive(Default)]
 struct Voice {
     active: bool,
     pos: f64, // frames played since trigger, in sample frames
+    transpose: f64,
+}
+
+/// Engine -> UI state, read lock-free.
+#[derive(Default)]
+pub struct Shared {
+    pub playhead: AtomicUsize, // step index, usize::MAX when stopped
+    peak: [AtomicU32; 2],      // f32 bits; max |sample| since the UI last read it
+}
+
+impl Shared {
+    /// Peak level (L, R) since the last call.
+    pub fn take_peaks(&self) -> [f32; 2] {
+        self.peak.each_ref().map(|p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+    }
 }
 
 pub struct Engine {
@@ -230,15 +313,23 @@ pub struct Engine {
     playing: bool,
     step: usize,
     until_next: f64, // samples until the next step fires
+    metronome: bool,
+    click_t: f32, // seconds since the last metronome click
+    click_hz: f32,
+    master: f32,
+    preview: Option<(Arc<Sample>, f64)>,
     rx: Receiver<Msg>,
-    pub playhead: Arc<AtomicUsize>, // step index, usize::MAX when stopped
+    pub shared: Arc<Shared>,
 }
 
 impl Engine {
     pub fn new(sr: f32, mut channels: Vec<Channel>, bpm: f32, rx: Receiver<Msg>) -> Self {
-        channels.reserve(MAX_CHANNELS.saturating_sub(channels.len()));
+        channels.truncate(MAX_CHANNELS);
+        channels.reserve(MAX_CHANNELS - channels.len());
         let mut voices = Vec::with_capacity(MAX_CHANNELS);
         voices.resize_with(channels.len(), Voice::default);
+        let shared = Arc::new(Shared::default());
+        shared.playhead.store(usize::MAX, Ordering::Relaxed);
         Engine {
             sr,
             channels,
@@ -248,8 +339,13 @@ impl Engine {
             playing: false,
             step: 0,
             until_next: 0.0,
+            metronome: false,
+            click_t: 1.0,
+            click_hz: 1000.0,
+            master: 0.8,
+            preview: None,
             rx,
-            playhead: Arc::new(AtomicUsize::new(usize::MAX)),
+            shared,
         }
     }
 
@@ -260,18 +356,19 @@ impl Engine {
         if step % 2 == 0 { base * (1.0 + s) } else { base * (1.0 - s) }
     }
 
+    // shortcut: messages that replace channels/samples may free memory here on the audio thread; hand old data back to the UI if that ever glitches
     fn handle_msgs(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Bpm(b) => self.bpm = b.clamp(10.0, 522.0),
                 Msg::Swing(s) => self.swing = s.clamp(0.0, 1.0),
-                Msg::Play(p) => {
-                    self.playing = p;
+                Msg::Play => self.playing = true,
+                Msg::Pause => self.playing = false,
+                Msg::Stop => {
+                    self.playing = false;
                     self.step = 0;
                     self.until_next = 0.0;
-                    if !p {
-                        self.playhead.store(usize::MAX, Ordering::Relaxed);
-                    }
+                    self.shared.playhead.store(usize::MAX, Ordering::Relaxed);
                 }
                 Msg::Channel(c, ch) if c < self.channels.len() => {
                     let same = match (&ch.sample, &self.channels[c].sample) {
@@ -281,7 +378,6 @@ impl Engine {
                     if !same {
                         self.voices[c] = Voice::default(); // new sound: stop the old one
                     }
-                    // shortcut: a replaced sample may be freed here on the audio thread; hand it back to the UI if that ever glitches
                     self.channels[c] = ch;
                 }
                 Msg::Channel(c, ch) if c == self.channels.len() && c < MAX_CHANNELS => {
@@ -289,8 +385,17 @@ impl Engine {
                     self.voices.push(Voice::default());
                 }
                 Msg::Channel(..) => {}
-                Msg::Trigger(c) if c < self.voices.len() => self.voices[c] = Voice { active: true, pos: 0.0 },
-                Msg::Trigger(_) => {}
+                Msg::Truncate(n) => {
+                    self.channels.truncate(n);
+                    self.voices.truncate(n);
+                }
+                Msg::Trigger(c, st) if c < self.voices.len() => {
+                    self.voices[c] = Voice { active: true, pos: 0.0, transpose: 2f64.powf(st as f64 / 12.0) }
+                }
+                Msg::Trigger(..) => {}
+                Msg::Metronome(on) => self.metronome = on,
+                Msg::MasterVol(v) => self.master = v.clamp(0.0, 2.0),
+                Msg::Preview(s) => self.preview = s.map(|s| (s, 0.0)),
             }
         }
     }
@@ -298,15 +403,20 @@ impl Engine {
     /// Fill an interleaved buffer with `nch` channels per frame.
     pub fn process(&mut self, out: &mut [f32], nch: usize) {
         self.handle_msgs();
+        let mut peak = [0.0f32; 2];
         for frame in out.chunks_mut(nch) {
             if self.playing {
                 if self.until_next <= 0.0 {
                     for (c, ch) in self.channels.iter().enumerate() {
                         if ch.steps[self.step] {
-                            self.voices[c] = Voice { active: true, pos: 0.0 };
+                            self.voices[c] = Voice { active: true, pos: 0.0, transpose: 1.0 };
                         }
                     }
-                    self.playhead.store(self.step, Ordering::Relaxed);
+                    if self.step % 4 == 0 {
+                        self.click_t = 0.0;
+                        self.click_hz = if self.step == 0 { 1600.0 } else { 1000.0 }; // accent the bar
+                    }
+                    self.shared.playhead.store(self.step, Ordering::Relaxed);
                     self.until_next += self.step_len(self.step);
                     self.step = (self.step + 1) % STEPS;
                 }
@@ -321,19 +431,37 @@ impl Engine {
                     v.active = false;
                     continue;
                 };
-                let (s0, s1) = ch.region(smp.frames.len());
+                let p = &ch.p;
+                let (s0, s1) = p.region(smp.frames.len());
                 if v.pos >= (s1 - s0) as f64 {
                     v.active = false;
                     continue;
                 }
-                let x = if ch.reverse { (s1 - s0) as f64 - 1.0 - v.pos } else { v.pos };
-                let [a, b] = read(&smp.frames[s0..s1], x, ch.interp);
-                v.pos += (smp.rate / self.sr) as f64 * 2f64.powf(ch.pitch as f64 / 12.0);
-                let g = if ch.invert { -ch.vol } else { ch.vol };
-                l += a * g * (1.0 - ch.pan).min(1.0);
-                r += b * g * (1.0 + ch.pan).min(1.0);
+                let x = if p.reverse { (s1 - s0) as f64 - 1.0 - v.pos } else { v.pos };
+                let [a, b] = read(&smp.frames[s0..s1], x, p.interp);
+                v.pos += (smp.rate / self.sr) as f64 * p.speed() * v.transpose;
+                let g = if p.invert { -p.vol } else { p.vol };
+                l += a * g * (1.0 - p.pan).min(1.0);
+                r += b * g * (1.0 + p.pan).min(1.0);
             }
-            let (l, r) = (l.tanh(), r.tanh()); // soft-clip master
+            if let Some((smp, pos)) = &mut self.preview {
+                match smp.frames.get(*pos as usize) {
+                    Some(f) => {
+                        l += f[0] * 0.8;
+                        r += f[1] * 0.8;
+                        *pos += (smp.rate / self.sr) as f64;
+                    }
+                    None => self.preview = None,
+                }
+            }
+            if self.metronome && self.click_t < 0.05 {
+                let c = (std::f32::consts::TAU * self.click_hz * self.click_t).sin() * (-self.click_t * 80.0).exp() * 0.4;
+                l += c;
+                r += c;
+            }
+            self.click_t += 1.0 / self.sr;
+            let (l, r) = ((l * self.master).tanh(), (r * self.master).tanh()); // soft-clip master
+            peak = [peak[0].max(l.abs()), peak[1].max(r.abs())];
             match frame {
                 [m] => *m = (l + r) * 0.5,
                 [fl, fr, rest @ ..] => {
@@ -342,6 +470,10 @@ impl Engine {
                 }
                 [] => {}
             }
+        }
+        // positive f32 bit patterns order like the floats, so fetch_max works on the bits
+        for (a, p) in self.shared.peak.iter().zip(peak) {
+            a.fetch_max(p.to_bits(), Ordering::Relaxed);
         }
     }
 }
@@ -355,36 +487,66 @@ mod tests {
         buf[from..].iter().position(|x| x.abs() > 1e-4).map(|i| i + from)
     }
 
+    fn drums() -> Vec<Channel> {
+        builtin_drums().into_iter().map(|s| Channel { p: Params { vol: 1.0, ..Params::default() }, sample: Some(s), steps: [false; STEPS] }).collect()
+    }
+
+    fn engine(chans: Vec<Channel>) -> (Engine, std::sync::mpsc::Sender<Msg>) {
+        let (tx, rx) = channel();
+        let mut e = Engine::new(48_000.0, chans, 120.0, rx);
+        e.master = 1.0;
+        (e, tx)
+    }
+
     #[test]
     fn steps_fire_on_tempo_grid() {
-        let (tx, rx) = channel();
-        let mut chans = default_channels();
-        chans.iter_mut().for_each(|c| c.steps = [false; STEPS]);
+        let mut chans = drums();
         chans[0].steps[4] = true;
-        let mut e = Engine::new(48_000.0, chans, 120.0, rx);
-        tx.send(Msg::Play(true)).unwrap();
+        let (mut e, tx) = engine(chans);
+        tx.send(Msg::Play).unwrap();
         let mut buf = vec![0.0; 48_000];
         e.process(&mut buf, 1);
         // 120 BPM -> 16th = 6000 samples, step 4 starts at 24000
         assert_eq!(first_sound_after(&buf, 0), Some(24_000));
-        assert_eq!(e.playhead.load(Ordering::Relaxed), 7); // 48000 samples = 8 steps
+        assert_eq!(e.shared.playhead.load(Ordering::Relaxed), 7); // 48000 samples = 8 steps
     }
 
     #[test]
-    fn stop_silences_playhead_and_new_notes() {
-        let (tx, rx) = channel();
-        let mut e = Engine::new(48_000.0, default_channels(), 120.0, rx);
-        tx.send(Msg::Play(false)).unwrap();
+    fn pause_keeps_position_and_stop_rewinds() {
+        let (mut e, tx) = engine(drums());
+        tx.send(Msg::Play).unwrap();
+        let mut buf = vec![0.0; 6000 * 3 + 10];
+        e.process(&mut buf, 1);
+        tx.send(Msg::Pause).unwrap();
+        e.process(&mut buf, 1);
+        assert_eq!(e.shared.playhead.load(Ordering::Relaxed), 3);
+        tx.send(Msg::Play).unwrap();
+        e.process(&mut buf[..6000], 1);
+        assert_eq!(e.shared.playhead.load(Ordering::Relaxed), 4);
+        tx.send(Msg::Stop).unwrap();
+        e.process(&mut buf, 1);
+        assert_eq!(e.shared.playhead.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(e.step, 0);
+    }
+
+    #[test]
+    fn stopped_engine_is_silent_and_metronome_clicks_on_beats() {
+        let (mut e, tx) = engine(drums());
         let mut buf = vec![0.0; 4800];
         e.process(&mut buf, 2);
         assert!(buf.iter().all(|&x| x == 0.0));
-        assert_eq!(e.playhead.load(Ordering::Relaxed), usize::MAX);
+        tx.send(Msg::Metronome(true)).unwrap();
+        tx.send(Msg::Play).unwrap();
+        let mut buf = vec![0.0; 30_000];
+        e.process(&mut buf, 1);
+        assert!(buf[1..100].iter().any(|x| x.abs() > 0.05)); // beat 1
+        assert!(buf[10_000..20_000].iter().all(|x| x.abs() < 1e-3)); // between beats
+        assert!(buf[24_001..24_100].iter().any(|x| x.abs() > 0.05)); // beat 2
     }
 
     #[test]
     fn swing_keeps_pairs_on_grid() {
-        let (_tx, rx) = channel();
-        let mut e = Engine::new(48_000.0, default_channels(), 120.0, rx);
+        let (mut e, _tx) = engine(drums());
         e.swing = 0.7;
         assert!((e.step_len(0) + e.step_len(1) - 12_000.0).abs() < 1e-6);
         assert!(e.step_len(0) > e.step_len(1));
@@ -392,19 +554,18 @@ mod tests {
 
     /// Play channel `ch` once (via preview trigger) and return the left channel.
     fn play_once(ch: Channel, frames: usize) -> Vec<f32> {
-        let (tx, rx) = channel();
-        let mut e = Engine::new(48_000.0, vec![], 120.0, rx);
+        let (mut e, tx) = engine(vec![]);
         tx.send(Msg::Channel(0, ch)).unwrap();
-        tx.send(Msg::Trigger(0)).unwrap();
+        tx.send(Msg::Trigger(0, 0.0)).unwrap();
         let mut buf = vec![0.0; 2 * frames];
         e.process(&mut buf, 2);
         buf.chunks(2).map(|f| f[0]).collect()
     }
 
-    fn ramp_channel(n: usize) -> Channel {
+    fn ramp(p: Params) -> Channel {
         // 0.0, 0.01, 0.02 ... at the engine rate, so frame k plays value k/100 (pre-tanh)
-        let frames = (0..n).map(|k| [k as f32 / 100.0; 2]).collect();
-        Channel { vol: 1.0, interp: Interp::None, ..Channel::new(Some(Arc::new(Sample::from_frames("r".into(), frames, 48_000.0)))) }
+        let frames = (0..100).map(|k| [k as f32 / 100.0; 2]).collect();
+        Channel { p: Params { vol: 1.0, interp: Interp::None, ..p }, sample: Some(Arc::new(Sample::from_frames("r".into(), frames, 48_000.0))), steps: [false; STEPS] }
     }
 
     #[test]
@@ -415,13 +576,14 @@ mod tests {
         let mut w = hound::WavWriter::create(&path, spec).unwrap();
         (0..100).for_each(|_| w.write_sample(16384i16).unwrap());
         w.finalize().unwrap();
-        let smp = Sample::load(&path).unwrap();
+        let smp = Sample::from_source(path.to_str().unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(smp.frames.len(), 100);
         assert_eq!(smp.frames[0], [0.5, 0.5]);
 
         for interp in Interp::ALL {
-            let out = play_once(Channel { vol: 1.0, interp, ..Channel::new(Some(Arc::new(Sample::from_frames("t".into(), smp.frames.clone(), smp.rate)))) }, 400);
+            let ch = Channel { p: Params { vol: 1.0, interp, ..Params::default() }, sample: Some(smp.clone()), steps: [false; STEPS] };
+            let out = play_once(ch, 400);
             let want = 0.5f32.tanh();
             assert!((out[0] - want).abs() < 1e-6, "{interp:?}");
             assert!((out[199] - want).abs() < 1e-6, "{interp:?}"); // 100 frames at 24k last 200 at 48k
@@ -430,28 +592,36 @@ mod tests {
     }
 
     #[test]
-    fn trim_reverse_polarity_and_pitch() {
+    fn trim_reverse_polarity_pitch_and_resample_mul() {
         let t = |x: f32| x.tanh();
-        // trim to frames 20..40
-        let out = play_once(Channel { start: 0.2, end: 0.4, ..ramp_channel(100) }, 50);
+        let out = play_once(ramp(Params { start: 0.2, end: 0.4, ..Params::default() }), 50);
         assert_eq!((out[0], out[19], out[20]), (t(0.2), t(0.39), 0.0));
-        // reverse plays the trimmed region backwards
-        let out = play_once(Channel { start: 0.2, end: 0.4, reverse: true, ..ramp_channel(100) }, 50);
+        let out = play_once(ramp(Params { start: 0.2, end: 0.4, reverse: true, ..Params::default() }), 50);
         assert_eq!((out[0], out[19], out[20]), (t(0.39), t(0.2), 0.0));
-        // polarity flips the sign
-        let out = play_once(Channel { invert: true, ..ramp_channel(100) }, 10);
+        let out = play_once(ramp(Params { invert: true, ..Params::default() }), 10);
         assert_eq!(out[5], t(-0.05));
         // +12 semitones plays twice as fast: 100 frames in 50
-        let out = play_once(Channel { pitch: 12.0, ..ramp_channel(100) }, 60);
+        let out = play_once(ramp(Params { pitch: 12.0, ..Params::default() }), 60);
         assert_eq!((out[1], out[49], out[50]), (t(0.02), t(0.98), 0.0));
-        // pan hard left silences the right side
-        let (tx, rx) = channel();
-        let mut e = Engine::new(48_000.0, vec![], 120.0, rx);
-        tx.send(Msg::Channel(0, Channel { pan: -1.0, ..ramp_channel(100) })).unwrap();
-        tx.send(Msg::Trigger(0)).unwrap();
-        let mut buf = vec![0.0; 20];
+        // resample mode: MUL 2 plays at half speed
+        let out = play_once(ramp(Params { mul: 2.0, ..Params::default() }), 210);
+        assert_eq!((out[2], out[199], out[200]), (t(0.01), t(0.99), 0.0));
+        // stretch modes don't resample live: the rendered sample already carries pitch/length
+        let out = play_once(ramp(Params { mode: StretchMode::Stretch, st_pitch: 12.0, mul: 2.0, ..Params::default() }), 110);
+        assert_eq!((out[99], out[100]), (t(0.99), 0.0));
+    }
+
+    #[test]
+    fn pan_and_master_meter() {
+        let (mut e, tx) = engine(vec![]);
+        tx.send(Msg::Channel(0, ramp(Params { pan: -1.0, ..Params::default() }))).unwrap();
+        tx.send(Msg::Trigger(0, 0.0)).unwrap();
+        let mut buf = vec![0.0; 2 * 100];
         e.process(&mut buf, 2);
         assert!(buf[2] > 0.0 && buf[3] == 0.0);
+        let [pl, pr] = e.shared.take_peaks();
+        assert!((pl - 0.99f32.tanh()).abs() < 1e-6 && pr == 0.0);
+        assert_eq!(e.shared.take_peaks(), [0.0, 0.0]); // reading resets
     }
 
     #[test]
@@ -459,12 +629,14 @@ mod tests {
         let f: Vec<[f32; 2]> = [0.0, 1.0, 0.0, -1.0].iter().map(|&v| [v, v]).collect();
         assert_eq!(read(&f, 1.0, Interp::Hermite), [1.0, 1.0]);
         assert_eq!(read(&f, 1.5, Interp::Linear), [0.5, 0.5]);
-        let ch = Channel { start: 0.9, end: 0.1, ..Channel::new(None) };
-        assert_eq!(ch.region(10), (9, 10));
+        let p = Params { start: 0.9, end: 0.1, ..Params::default() };
+        assert_eq!(p.region(10), (9, 10));
     }
 
     #[test]
-    fn missing_file_is_an_error_not_a_panic() {
-        assert!(Sample::load(Path::new("/nonexistent/x.wav")).is_err());
+    fn sources_resolve_or_error() {
+        assert_eq!(Sample::from_source("builtin:Hat").unwrap().name, "Hat");
+        assert!(Sample::from_source("builtin:Nope").is_err());
+        assert!(Sample::from_source("/nonexistent/x.wav").is_err());
     }
 }

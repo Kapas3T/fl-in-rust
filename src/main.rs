@@ -1,8 +1,10 @@
 mod engine;
+mod sampler;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
-use engine::{default_channels, Channel, Engine, Inst, Msg, Sample, MAX_CHANNELS, STEPS};
+use engine::{default_channels, Channel, Engine, Msg, Sample, MAX_CHANNELS, STEPS};
+use sampler::{knob, pan_text, pct};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -10,6 +12,7 @@ use std::sync::Arc;
 
 struct App {
     channels: Vec<Channel>,
+    open: Vec<bool>, // sampler window open, per channel
     bpm: f32,
     swing: f32,
     playing: bool,
@@ -35,10 +38,48 @@ fn start_audio(channels: Vec<Channel>, bpm: f32) -> Result<(cpal::Stream, Sender
     Ok((stream, tx, playhead))
 }
 
+fn pick_wav() -> Option<PathBuf> {
+    rfd::FileDialog::new().add_filter("WAV audio", &["wav", "WAV"]).pick_file()
+}
+
 impl App {
     fn toggle_play(&mut self) {
         self.playing = !self.playing;
         let _ = self.tx.send(Msg::Play(self.playing));
+    }
+
+    fn sync(&self, c: usize) {
+        let _ = self.tx.send(Msg::Channel(c, self.channels[c].clone()));
+    }
+
+    /// Append a channel; returns its index, or None at the channel limit.
+    fn add_channel(&mut self, ch: Channel) -> Option<usize> {
+        if self.channels.len() >= MAX_CHANNELS {
+            self.error = Some(format!("channel limit ({MAX_CHANNELS}) reached"));
+            return None;
+        }
+        self.channels.push(ch);
+        self.open.push(false);
+        let c = self.channels.len() - 1;
+        self.sync(c);
+        Some(c)
+    }
+
+    /// Load a WAV into channel `target`, or into a new channel when `None`.
+    fn load_sample(&mut self, path: PathBuf, target: Option<usize>) {
+        let smp = match Sample::load(&path) {
+            Ok(s) => Arc::new(s),
+            Err(e) => return self.error = Some(e),
+        };
+        match target {
+            Some(c) => {
+                self.channels[c].sample = Some(smp);
+                self.sync(c);
+            }
+            None => {
+                self.add_channel(Channel::new(Some(smp)));
+            }
+        }
     }
 
     fn transport(&mut self, ui: &mut egui::Ui) {
@@ -60,40 +101,19 @@ impl App {
         });
     }
 
-    /// Load a WAV into channel `target`, or into a new channel when `None`.
-    fn load_sample(&mut self, path: PathBuf, target: Option<usize>) {
-        let inst = match Sample::load(&path) {
-            Ok(s) => Inst::Sample(Arc::new(s)),
-            Err(e) => return self.error = Some(e),
-        };
-        match target {
-            Some(c) => {
-                self.channels[c].inst = inst.clone();
-                let _ = self.tx.send(Msg::SetInst(c, inst));
-            }
-            None if self.channels.len() < MAX_CHANNELS => {
-                let ch = Channel::new(inst);
-                self.channels.push(ch.clone());
-                let _ = self.tx.send(Msg::AddChannel(ch));
-            }
-            None => self.error = Some(format!("channel limit ({MAX_CHANNELS}) reached")),
-        }
-    }
-
-    fn channel_rack(&mut self, ui: &mut egui::Ui) {
+    /// Draws the rack; returns file loads requested (path, target channel or None for a new one).
+    fn channel_rack(&mut self, ui: &mut egui::Ui, dropped: &[PathBuf], pointer: Option<egui::Pos2>) -> Vec<(PathBuf, Option<usize>)> {
         let head = self.playhead.load(Ordering::Relaxed);
-        let mut loads: Vec<(PathBuf, Option<usize>)> = vec![];
-        let (dropped, pointer) = ui.input(|i| (i.raw.dropped_files.clone(), i.pointer.hover_pos()));
+        let mut loads = vec![];
+        let mut changed = vec![];
         for (c, ch) in self.channels.iter_mut().enumerate() {
             let row = ui.horizontal(|ui| {
-                if ui.add(egui::Slider::new(&mut ch.vol, 0.0..=1.0).show_value(false)).changed() {
-                    let _ = self.tx.send(Msg::Volume(c, ch.vol));
-                }
-                let name = egui::Button::new(egui::RichText::new(ch.inst.name()).small()).truncate();
-                if ui.add_sized([110.0, 22.0], name).on_hover_text("Click to load a sample, or drop a WAV on this row").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("WAV audio", &["wav", "WAV"]).pick_file() {
-                        loads.push((p, Some(c)));
-                    }
+                let mut dirty = knob(ui, &mut ch.pan, -1.0, 1.0, 0.0, 20.0, "", pan_text).changed();
+                dirty |= knob(ui, &mut ch.vol, 0.0, 1.0, 0.78, 20.0, "", pct).changed();
+                let open = &mut self.open[c];
+                let name = egui::Button::new(RichText::new(ch.name()).small()).truncate().selected(*open);
+                if ui.add_sized([110.0, 22.0], name).on_hover_text("Open channel settings · drop a WAV on this row to replace it").clicked() {
+                    *open = !*open;
                 }
                 for s in 0..STEPS {
                     // FL-style alternating colour per beat (4 steps)
@@ -112,27 +132,50 @@ impl App {
                     let new = if resp.clicked() { Some(!ch.steps[s]) } else if resp.secondary_clicked() { Some(false) } else { None };
                     if let Some(v) = new {
                         ch.steps[s] = v;
-                        let _ = self.tx.send(Msg::Step(c, s, v));
+                        dirty = true;
                     }
                 }
+                dirty
             });
+            if row.inner {
+                changed.push(c);
+            }
             // a file dropped on a row replaces that channel's sound (FL behaviour)
             if pointer.is_some_and(|p| row.response.rect.contains(p)) {
-                loads.extend(dropped.iter().take(1).map(|f| f.path().to_path_buf()).map(|p| (p, Some(c))));
+                loads.extend(dropped.iter().take(1).map(|p| (p.clone(), Some(c))));
             }
         }
-        let dropped_on_row = !loads.is_empty();
-        if !dropped_on_row {
-            loads.extend(dropped.iter().map(|f| f.path().to_path_buf()).map(|p| (p, None)));
-        }
-        if ui.button("+ Add samples…").clicked() {
-            for p in rfd::FileDialog::new().add_filter("WAV audio", &["wav", "WAV"]).pick_files().unwrap_or_default() {
-                loads.push((p, None));
+        changed.into_iter().for_each(|c| self.sync(c));
+        if ui.button("+ Add sampler").on_hover_text("New empty sampler channel").clicked() {
+            if let Some(c) = self.add_channel(Channel::new(None)) {
+                self.open[c] = true;
             }
         }
-        for (p, target) in loads {
-            self.load_sample(p, target);
+        loads
+    }
+
+    /// Draws open sampler windows; returns file loads requested from them.
+    fn sampler_windows(&mut self, ctx: &egui::Context, dropped: &[PathBuf], pointer: Option<egui::Pos2>) -> Vec<(PathBuf, Option<usize>)> {
+        let mut loads = vec![];
+        for c in 0..self.channels.len() {
+            if !self.open[c] {
+                continue;
+            }
+            let out = sampler::window(ctx, c, &mut self.channels[c], &mut self.open[c]);
+            if out.changed {
+                self.sync(c);
+            }
+            if out.preview {
+                let _ = self.tx.send(Msg::Trigger(c));
+            }
+            if out.load {
+                loads.extend(pick_wav().map(|p| (p, Some(c))));
+            }
+            if out.drop_rect.zip(pointer).is_some_and(|(r, p)| r.contains(p)) {
+                loads.extend(dropped.iter().take(1).map(|p| (p.clone(), Some(c))));
+            }
         }
+        loads
     }
 }
 
@@ -141,6 +184,12 @@ impl eframe::App for App {
         if ui.input(|i| i.key_pressed(egui::Key::Space)) {
             self.toggle_play();
         }
+        let (dropped, pointer, hovering) = ui.input(|i| {
+            let paths: Vec<PathBuf> = i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect();
+            (paths, i.pointer.hover_pos(), !i.raw.hovered_files.is_empty())
+        });
+        // windows first: a drop on a sampler's waveform wins over the rack row underneath
+        let mut loads = self.sampler_windows(&ui.ctx().clone(), &dropped, pointer);
         egui::Panel::top("transport").show(ui, |ui| self.transport(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Channel rack");
@@ -149,11 +198,20 @@ impl eframe::App for App {
                     self.error = None;
                 }
             }
-            if ui.input(|i| !i.raw.hovered_files.is_empty()) {
-                ui.label("Drop on a channel to replace it, anywhere else to add a new channel");
+            if hovering {
+                ui.label("Drop on a channel or sampler to replace its sound, anywhere else to add a new channel");
             }
-            egui::ScrollArea::vertical().show(ui, |ui| self.channel_rack(ui));
+            let rack = egui::ScrollArea::vertical().show(ui, |ui| self.channel_rack(ui, &dropped, pointer)).inner;
+            if loads.is_empty() {
+                loads = rack;
+            }
         });
+        if loads.is_empty() {
+            loads.extend(dropped.into_iter().map(|p| (p, None)));
+        }
+        for (p, target) in loads {
+            self.load_sample(p, target);
+        }
         if self.playing {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16)); // animate playhead only while playing
         }
@@ -167,9 +225,10 @@ fn main() -> eframe::Result<()> {
         eprintln!("could not start audio: {e}");
         std::process::exit(1)
     });
-    let app = App { channels, bpm, swing: 0.0, playing: false, tx, playhead, error: None, _stream: stream };
+    let open = vec![false; channels.len()];
+    let app = App { channels, open, bpm, swing: 0.0, playing: false, tx, playhead, error: None, _stream: stream };
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([560.0, 320.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native("flrs", opts, Box::new(|_| Ok(Box::new(app))))
